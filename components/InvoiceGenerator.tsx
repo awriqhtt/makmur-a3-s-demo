@@ -31,6 +31,8 @@ import {
   AlertTriangle,
   Info,
   Settings,
+  FileSpreadsheet,
+  FilePlus,
 } from "lucide-react";
 import { ALL_PRODUCTS } from "@/lib/data";
 import Logomark from "@/components/Logomark";
@@ -41,6 +43,13 @@ const COMPANY_DEFAULT = {
   phone: "0878-7831-1243",
   email: "management@makmurathrees.com",
 };
+
+// Kolom custom di tabel item. Default: TIDAK ada (tabel polos). Kolom pertama
+// yang ditambahkan / di-ON-kan otomatis bernama "Outlet"; namanya bisa diganti
+// langsung di header kanvas. Maks. MAX_CUSTOM_COLS supaya tabel tidak sesak.
+const DEFAULT_CUSTOM_COLS: CustomCol[] = [];
+const DEFAULT_CUSTOM_COL_NAME = "Outlet";
+const MAX_CUSTOM_COLS = 3;
 
 const DEFAULT_BANK = {
   bankName: "Bank BCA",
@@ -146,7 +155,12 @@ type LineItem = {
   unit: string;
   qty: number;
   price: number;
+  // Nilai kolom custom (mis. Outlet), key = CustomCol.id.
+  extras?: Record<string, string>;
 };
+
+// Kolom custom di tabel item (default satu kolom: "Outlet").
+type CustomCol = { id: string; label: string };
 
 // Satu Surat Jalan = satu "batch kirim". Satu invoice bisa punya banyak
 // Shipment (SJ-XXX-1, SJ-XXX-2, dst). `itemsById` nyimpen qty yang dikirim
@@ -162,12 +176,16 @@ type Shipment = {
   id: string;
   seq: number;
   date: string;
+  // true kalau tanggal SJ pernah diubah manual (berhenti ikut tanggal invoice)
+  dateTouched: boolean;
   // Kode GR / penerimaan barang dari customer. Per pengiriman, karena
   // tiap pengiriman diterima sendiri-sendiri.
   grCode: string;
   // Alamat tujuan per pengiriman.
   shipTo: ShipTo;
   itemsById: Record<string, ShipmentItemEntry>;
+  // Tampilkan kolom custom (Outlet, dll) di SJ ini. undefined = ON (default).
+  showCustomCols?: boolean;
 };
 
 // Alamat tujuan satu surat jalan. Default: sama dengan alamat customer di
@@ -199,8 +217,14 @@ type ExportDoc = {
 
 type BuiltPdf = { fileName: string; pdf: import("jspdf").jsPDF };
 
-// Dialog konfirmasi yang sedang aktif (hapus SJ / keluar).
-type ConfirmState = { kind: "logout" } | { kind: "shipment"; id: string };
+// Satu sel di export Excel.
+type Cell = string | number;
+
+// Dialog konfirmasi yang sedang aktif (hapus SJ / keluar / invoice baru).
+type ConfirmState =
+  | { kind: "logout" }
+  | { kind: "newInvoice" }
+  | { kind: "shipment"; id: string };
 
 // Satu halaman hasil paginasi: baris item [start, end), apakah blok total
 // ada di halaman ini, dan apakah blok rekening + tanda tangan ada di sini.
@@ -211,6 +235,339 @@ type PageSlice = {
   rest: boolean;
   pad?: number; // tambahan padding per baris (px) untuk halaman ini
 };
+
+// ── Autosave draft (localStorage) ────────────────────────────────────────
+// Semua isian dokumen disimpan ke localStorage supaya tidak hilang kalau
+// browser tidak sengaja di-refresh / tab tertutup. Tanda tangan disimpan
+// sebagai data URL (blob: URL mati setelah refresh), di-resize maks. 400px.
+const DRAFT_KEY = "makmur-invoice-generator:draft:v1";
+const DRAFT_SAVE_DELAY = 500; // ms setelah perubahan terakhir
+const SIGNATURE_MAX_PX = 400;
+
+type DraftData = {
+  docType: DocType;
+  customerName: string;
+  customer: { address: string; phone: string; email: string };
+  invoiceNumber: string;
+  invoiceNumberTouched: boolean;
+  invoiceDate: string;
+  poNumber: string;
+  showPo: boolean;
+  showSjPo: boolean;
+  customCols: CustomCol[];
+  customColsOn: boolean;
+  topDays: number | null;
+  customTopDays: number | "";
+  dueDate: string;
+  items: LineItem[];
+  discountType: "percent" | "fixed";
+  discountValue: number;
+  shippingCost: number;
+  taxEnabled: boolean;
+  taxRate: number;
+  bank: typeof DEFAULT_BANK;
+  signatureUrl: string | null;
+  signerName: string;
+  signerTitle: string;
+  showStamp: boolean;
+  showLogo: boolean;
+  showMateraiBox: boolean;
+  showSjStamp: boolean;
+  showSjSignature: boolean;
+  shipments: Shipment[];
+  activeShipmentId: string;
+};
+
+// ── Kolom custom: helper ────────────────────────────────────────────────
+// Placeholder sel kolom custom: "Nama <nama kolom>" (Outlet -> "Nama Outlet").
+const customPlaceholder = (label: string) =>
+  label.trim() ? `Nama ${label.trim()}` : "Isi di sini";
+
+const getExtra = (row: any, colId: string): string =>
+  (row?.extras && typeof row.extras[colId] === "string"
+    ? row.extras[colId]
+    : "") as string;
+
+// Jumlah baris yang digabung (rowSpan) per baris untuk satu kolom: angka > 0
+// di baris pertama sebuah grup, 0 di baris lain dalam grup yang sama. Hanya
+// baris BERURUTAN dengan isi sama yang digabung; isi kosong tidak digabung.
+function computeSpans(values: string[]): number[] {
+  const spans: number[] = new Array(values.length).fill(1);
+  let i = 0;
+  while (i < values.length) {
+    const v = values[i].trim();
+    let j = i + 1;
+    if (v) while (j < values.length && values[j].trim() === v) j++;
+    spans[i] = j - i;
+    for (let k = i + 1; k < j; k++) spans[k] = 0;
+    i = j;
+  }
+  return spans;
+}
+
+// Lebar kolom custom (satuan ch), stabil di semua halaman karena dihitung
+// dari seluruh baris, bukan dari satu halaman saja.
+function customColWidth(label: string, values: string[]): number {
+  const maxLen = values.reduce((m, v) => Math.max(m, v.trim().length), 0);
+  const w = Math.max(maxLen * 0.9 + 1, label.length * 0.85 + 1);
+  return Math.min(26, Math.max(8, Math.ceil(w)));
+}
+
+// Baris item yang belum diisi (dipakai Enter/Tab di canvas supaya tidak
+// menumpuk baris kosong, dan untuk mengenali draft kosong).
+function isBlankItem(it: LineItem) {
+  return !it.name.trim() && !it.price;
+}
+
+// Draft "kosong" = isi dokumen belum disentuh (pengaturan seperti rekening
+// dan tanda tangan tidak dihitung). Dipakai supaya banner "Draft dipulihkan"
+// tidak muncul untuk invoice yang masih kosong.
+function isDraftBlank(d: Partial<DraftData>) {
+  const blank = (v?: string) => !(v ?? "").trim();
+  const shipments = d.shipments ?? [];
+  return (
+    blank(d.customerName) &&
+    blank(d.customer?.address) &&
+    blank(d.customer?.phone) &&
+    blank(d.customer?.email) &&
+    blank(d.poNumber) &&
+    (d.items ?? []).every((it) => isBlankItem(it)) &&
+    !d.discountValue &&
+    !d.shippingCost &&
+    !d.taxEnabled &&
+    shipments.length <= 1 &&
+    shipments.every(
+      (s) =>
+        blank(s.grCode) &&
+        s.shipTo.sameAsCustomer &&
+        blank(s.shipTo.name) &&
+        blank(s.shipTo.address) &&
+        blank(s.shipTo.phone),
+    )
+  );
+}
+
+// Validasi data dari localStorage field per field: data rusak / versi lama
+// tidak boleh bikin halaman error, field yang tidak valid dilewati saja.
+function sanitizeDraft(raw: any): Partial<DraftData> {
+  const out: Partial<DraftData> = {};
+  if (!raw || typeof raw !== "object") return out;
+  const isStr = (v: any): v is string => typeof v === "string";
+  const isNum = (v: any): v is number =>
+    typeof v === "number" && Number.isFinite(v);
+  const isBool = (v: any): v is boolean => typeof v === "boolean";
+
+  if (raw.docType === "invoice" || raw.docType === "suratJalan")
+    out.docType = raw.docType;
+  if (isStr(raw.customerName)) out.customerName = raw.customerName;
+  if (raw.customer && typeof raw.customer === "object") {
+    out.customer = {
+      address: isStr(raw.customer.address) ? raw.customer.address : "",
+      phone: isStr(raw.customer.phone) ? raw.customer.phone : "",
+      email: isStr(raw.customer.email) ? raw.customer.email : "",
+    };
+  }
+  if (isStr(raw.invoiceNumber) && raw.invoiceNumber)
+    out.invoiceNumber = raw.invoiceNumber;
+  if (isBool(raw.invoiceNumberTouched))
+    out.invoiceNumberTouched = raw.invoiceNumberTouched;
+  if (isStr(raw.invoiceDate) && raw.invoiceDate)
+    out.invoiceDate = raw.invoiceDate;
+  if (isStr(raw.poNumber)) out.poNumber = raw.poNumber;
+  if (isBool(raw.showPo)) out.showPo = raw.showPo;
+  if (isBool(raw.showSjPo)) out.showSjPo = raw.showSjPo;
+  if (Array.isArray(raw.customCols)) {
+    const cols = raw.customCols
+      .filter((c: any) => c && isStr(c.id) && c.id && isStr(c.label))
+      .slice(0, MAX_CUSTOM_COLS)
+      .map((c: any): CustomCol => ({ id: c.id, label: c.label }));
+    out.customCols = cols; // boleh kosong: user sudah menghapus semua kolom
+  }
+  if (isBool(raw.customColsOn)) out.customColsOn = raw.customColsOn;
+  if (raw.topDays === null || isNum(raw.topDays)) out.topDays = raw.topDays;
+  if (raw.customTopDays === "" || isNum(raw.customTopDays))
+    out.customTopDays = raw.customTopDays;
+  if (isStr(raw.dueDate) && raw.dueDate) out.dueDate = raw.dueDate;
+
+  if (Array.isArray(raw.items)) {
+    const items = raw.items
+      .filter((it: any) => it && isStr(it.id))
+      .map(
+        (it: any): LineItem => ({
+          id: it.id,
+          name: isStr(it.name) ? it.name : "",
+          unit: isStr(it.unit) ? it.unit : "pcs",
+          qty: isNum(it.qty) ? it.qty : 0,
+          price: isNum(it.price) ? it.price : 0,
+          extras:
+            it.extras && typeof it.extras === "object"
+              ? Object.fromEntries(
+                  Object.entries<any>(it.extras).filter(([, v]) => isStr(v)),
+                )
+              : undefined,
+        }),
+      );
+    if (items.length > 0) out.items = items;
+  }
+
+  if (raw.discountType === "percent" || raw.discountType === "fixed")
+    out.discountType = raw.discountType;
+  if (isNum(raw.discountValue)) out.discountValue = raw.discountValue;
+  if (isNum(raw.shippingCost)) out.shippingCost = raw.shippingCost;
+  if (isBool(raw.taxEnabled)) out.taxEnabled = raw.taxEnabled;
+  if (isNum(raw.taxRate)) out.taxRate = raw.taxRate;
+  if (raw.bank && typeof raw.bank === "object") {
+    out.bank = {
+      bankName: isStr(raw.bank.bankName) ? raw.bank.bankName : "",
+      accountNumber: isStr(raw.bank.accountNumber)
+        ? raw.bank.accountNumber
+        : "",
+      accountHolder: isStr(raw.bank.accountHolder)
+        ? raw.bank.accountHolder
+        : "",
+    };
+  }
+  if (raw.signatureUrl === null) out.signatureUrl = null;
+  else if (isStr(raw.signatureUrl) && raw.signatureUrl.startsWith("data:image/"))
+    out.signatureUrl = raw.signatureUrl;
+  if (isStr(raw.signerName)) out.signerName = raw.signerName;
+  if (isStr(raw.signerTitle)) out.signerTitle = raw.signerTitle;
+  if (isBool(raw.showStamp)) out.showStamp = raw.showStamp;
+  if (isBool(raw.showLogo)) out.showLogo = raw.showLogo;
+  if (isBool(raw.showMateraiBox)) out.showMateraiBox = raw.showMateraiBox;
+  if (isBool(raw.showSjStamp)) out.showSjStamp = raw.showSjStamp;
+  if (isBool(raw.showSjSignature)) out.showSjSignature = raw.showSjSignature;
+
+  if (Array.isArray(raw.shipments)) {
+    const shipments = raw.shipments
+      .filter((sh: any) => sh && isStr(sh.id) && isNum(sh.seq))
+      .map((sh: any): Shipment => {
+        const itemsById: Record<string, ShipmentItemEntry> = {};
+        if (sh.itemsById && typeof sh.itemsById === "object") {
+          for (const [k, e] of Object.entries<any>(sh.itemsById)) {
+            if (!e || typeof e !== "object") continue;
+            itemsById[k] = {
+              qty: isNum(e.qty) ? e.qty : 0,
+              included: !!e.included,
+              manuallyEdited: !!e.manuallyEdited,
+            };
+          }
+        }
+        return {
+          id: sh.id,
+          seq: sh.seq,
+          date: isStr(sh.date) && sh.date ? sh.date : todayISO(),
+          dateTouched: !!sh.dateTouched,
+          grCode: isStr(sh.grCode) ? sh.grCode : "",
+          showCustomCols: sh.showCustomCols !== false,
+          shipTo: {
+            sameAsCustomer: sh.shipTo?.sameAsCustomer !== false,
+            name: isStr(sh.shipTo?.name) ? sh.shipTo.name : "",
+            address: isStr(sh.shipTo?.address) ? sh.shipTo.address : "",
+            phone: isStr(sh.shipTo?.phone) ? sh.shipTo.phone : "",
+          },
+          itemsById,
+        };
+      });
+    if (shipments.length > 0) out.shipments = shipments;
+  }
+  if (isStr(raw.activeShipmentId)) out.activeShipmentId = raw.activeShipmentId;
+  return out;
+}
+
+function readDraftFromStorage(): {
+  savedAt: number;
+  data: Partial<DraftData>;
+} | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1) return null;
+    return {
+      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : Date.now(),
+      data: sanitizeDraft(parsed.data),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveDraftToStorage(data: DraftData) {
+  const payload = { v: 1, savedAt: Date.now(), data };
+  try {
+    window.localStorage.setItem(DRAFT_KEY, JSON.stringify(payload));
+    return;
+  } catch {
+    // Kemungkinan kuota penuh (biasanya karena gambar tanda tangan besar).
+  }
+  try {
+    window.localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({ ...payload, data: { ...data, signatureUrl: null } }),
+    );
+  } catch {
+    // localStorage tidak tersedia (mode privat dsb.) — abaikan.
+  }
+}
+
+function clearDraftStorage() {
+  try {
+    window.localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    // abaikan
+  }
+}
+
+// "hari ini 14.32" / "10 November 14.32" untuk banner draft dipulihkan.
+function formatSavedAt(ts: number) {
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString("id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return toISODate(d) === todayISO()
+    ? `hari ini ${time}`
+    : `${d.getDate()} ${MONTHS_ID[d.getMonth()]} ${time}`;
+}
+
+// File gambar -> data URL dengan sisi terpanjang maks. `maxPx`. PNG/WebP
+// tetap PNG (latar transparan tanda tangan terjaga), JPEG tetap JPEG.
+function resizeImageToDataUrl(file: File, maxPx: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const nw = img.naturalWidth || maxPx;
+        const nh = img.naturalHeight || maxPx;
+        const scale = Math.min(1, maxPx / Math.max(nw, nh));
+        const w = Math.max(1, Math.round(nw * scale));
+        const h = Math.max(1, Math.round(nh * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas tidak tersedia");
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(
+          file.type === "image/jpeg"
+            ? canvas.toDataURL("image/jpeg", 0.9)
+            : canvas.toDataURL("image/png"),
+        );
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("Gambar tidak bisa dibaca"));
+    };
+    img.src = objectUrl;
+  });
+}
 
 function currency(n: number) {
   return new Intl.NumberFormat("id-ID", {
@@ -284,11 +641,25 @@ function customerInitials(name: string) {
   return clean.slice(0, 3) || "CUST";
 }
 
-function autoInvoiceNumber(customerName: string) {
+// Bagian tanggal nomor invoice mengikuti TANGGAL INVOICE (dateISO), bukan
+// tanggal hari ini. Tanpa dateISO dipakai hari ini.
+const isoToYmd = (iso: string) => iso.replace(/-/g, "");
+const isValidISO = (iso: string) => /^\d{4}-\d{2}-\d{2}$/.test(iso);
+
+function autoInvoiceNumber(customerName: string, dateISO?: string) {
   const d = new Date();
-  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  const todayYmd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  const ymd = dateISO && isValidISO(dateISO) ? isoToYmd(dateISO) : todayYmd;
   const rand = String(Math.floor(Math.random() * 90) + 10);
   return `INV-${customerInitials(customerName)}-${ymd}-${rand}`;
+}
+
+// Ganti bagian tanggal (8 digit) di nomor invoice otomatis, supaya inisial
+// dan angka acak di belakangnya tidak ikut berubah. Kalau tidak ada 8 digit,
+// kembalikan null (pemanggil membuat nomor baru).
+function syncDateInNumber(num: string, dateISO: string): string | null {
+  if (!isValidISO(dateISO) || !/\d{8}/.test(num)) return null;
+  return num.replace(/\d{8}/, isoToYmd(dateISO));
 }
 
 function uid() {
@@ -328,6 +699,113 @@ function RefNumber({ value }: { value: string }) {
         </span>
       ))}
     </>
+  );
+}
+
+// Nomor referensi (No. PO / Kode GR) boleh lebih dari satu. Dipisah dengan
+// baris baru, koma, atau titik koma. Spasi di tepi dibuang, entri kosong dan
+// duplikat dihilangkan.
+function splitRefs(v: string): string[] {
+  const out: string[] = [];
+  for (const part of (v ?? "").split(/[\n,;]+/)) {
+    const t = part.trim();
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+// Teks beberapa baris -> satu baris (untuk sel export).
+function oneLine(v: string) {
+  return v.trim().replace(/\s*\n\s*/g, ", ");
+}
+
+// Baris kolom meta untuk No. PO / Kode GR. Tiap nomor tampil di baris
+// sendiri, rata kanan. Kalau kosong: disembunyikan, atau (dottedWhenEmpty)
+// diganti garis titik-titik supaya bisa ditulis tangan. borderBottom inline
+// supaya aman untuk html2canvas.
+// Kalau `editable` + `onChange` diberikan (canvas desktop), nilainya bisa
+// diketik langsung di tempat: Enter = baris baru (nomor berikutnya). Tinggi
+// textarea dibuat sama dengan versi statis supaya layout editor = PDF.
+function RefRow({
+  label,
+  value,
+  dottedWhenEmpty = false,
+  editable = false,
+  onChange,
+  placeholder,
+}: {
+  label: string;
+  value: string;
+  dottedWhenEmpty?: boolean;
+  editable?: boolean;
+  onChange?: (v: string) => void;
+  placeholder?: string;
+}) {
+  const refs = splitRefs(value);
+  if (editable && onChange) {
+    const empty = refs.length === 0;
+    return (
+      <div className="flex justify-between gap-3 items-start">
+        <span className="text-ink/40 whitespace-nowrap">{label}</span>
+        <textarea
+          value={value}
+          // Koma / titik koma langsung jadi baris baru: satu nomor = satu
+          // baris, tidak pernah digabung jadi satu nomor.
+          onChange={(e) => onChange(e.target.value.replace(/[,;]/g, "\n"))}
+          // Saat selesai mengetik: buang baris kosong, spasi tepi, duplikat.
+          onBlur={() => {
+            const clean = splitRefs(value).join("\n");
+            if (clean !== value) onChange(clean);
+          }}
+          placeholder={placeholder}
+          rows={Math.max(1, value.split("\n").length)}
+          wrap="off"
+          spellCheck={false}
+          // Border bawah 1px dikompensasi margin -1px (sama seperti Field)
+          // supaya tinggi tidak bergeser dibanding versi statis.
+          style={
+            {
+              fieldSizing: "content",
+              minWidth: 110,
+              padding: 0,
+              margin: "0 0 -1px",
+              display: "block",
+              overflow: "hidden",
+              ...(empty
+                ? { borderBottom: "1px dotted rgba(0,0,0,0.4)" }
+                : {}),
+            } as React.CSSProperties
+          }
+          className={`font-data text-ink/80 text-right bg-transparent outline-none resize-none rounded-none border-b placeholder:text-ink/30 ${
+            empty ? "" : "border-transparent hover:border-ink/20 focus:border-ink"
+          }`}
+        />
+      </div>
+    );
+  }
+  if (refs.length === 0 && !dottedWhenEmpty) return null;
+  return (
+    <div
+      className={`flex justify-between gap-3 ${
+        refs.length === 0 ? "items-end" : "items-start"
+      }`}
+    >
+      <span className="text-ink/40 whitespace-nowrap">{label}</span>
+      {refs.length > 0 ? (
+        <span className="font-data text-ink/80 text-right flex flex-col items-end">
+          {refs.map((r, i) => (
+            <span key={i} className="whitespace-nowrap">
+              {r}
+            </span>
+          ))}
+        </span>
+      ) : (
+        <span
+          className="inline-block min-w-[110px] h-4"
+          style={{ borderBottom: "1px dotted rgba(0,0,0,0.4)" }}
+        />
+      )}
+    </div>
   );
 }
 
@@ -429,8 +907,28 @@ function shipmentHasItems(shipment: Shipment | undefined) {
 }
 
 // Satu-satunya tempat nomor SJ dibentuk dari nomor invoice.
-function buildSuratJalanNumber(invoiceNumber: string, seq?: number) {
-  const base = invoiceNumber.replace(/^INV-/, "SJ-");
+// Nomor SJ diturunkan dari nomor invoice, dengan bagian tanggalnya mengikuti
+// TANGGAL SJ. Default tanggal SJ = tanggal invoice, jadi nomornya sama dengan
+// invoice; kalau tanggal SJ diubah, tanggal di nomor SJ ikut berubah. Kalau
+// nomor invoice diketik manual (tidak memuat tanggal invoice), tidak diubah.
+function buildSuratJalanNumber(
+  invoiceNumber: string,
+  seq?: number,
+  sjDateISO?: string,
+  invoiceDateISO?: string,
+) {
+  let base = invoiceNumber.replace(/^INV-/, "SJ-");
+  if (
+    sjDateISO &&
+    invoiceDateISO &&
+    isValidISO(sjDateISO) &&
+    isValidISO(invoiceDateISO)
+  ) {
+    const invYmd = isoToYmd(invoiceDateISO);
+    const sjYmd = isoToYmd(sjDateISO);
+    if (sjYmd !== invYmd && base.includes(invYmd))
+      base = base.replace(invYmd, sjYmd);
+  }
   return seq === undefined ? base : `${base}-${seq}`;
 }
 
@@ -756,6 +1254,7 @@ function Field({
   multiline = false,
   type = "text",
   showPlaceholder = false,
+  gridCell = false,
 }: {
   editable: boolean;
   value: string;
@@ -766,6 +1265,7 @@ function Field({
   multiline?: boolean;
   type?: string;
   showPlaceholder?: boolean;
+  gridCell?: boolean; // ikut navigasi Enter/Tab ala Excel di tabel item
 }) {
   if (!editable) {
     if (!value) {
@@ -810,6 +1310,7 @@ function Field({
   return (
     <input
       type={type}
+      data-gc={gridCell ? "1" : undefined}
       value={value}
       onChange={(e) => onChange?.(e.target.value)}
       placeholder={placeholder}
@@ -908,10 +1409,12 @@ function ItemNameField({
   editable,
   value,
   onChange,
+  gridCell = false,
 }: {
   editable: boolean;
   value: string;
   onChange: (v: string) => void;
+  gridCell?: boolean;
 }) {
   const { open, setOpen, pos, inputRef, dropdownRef } = useFloatingList(
     220,
@@ -945,6 +1448,13 @@ function ItemNameField({
           if (!open) setOpen(true);
         }}
         onFocus={() => setOpen(true)}
+        // Tutup daftar saat fokus pindah (Tab / Enter). Klik pada daftar tidak
+        // memindahkan fokus karena onMouseDown di bawah di-preventDefault.
+        onBlur={() => setOpen(false)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setOpen(false);
+        }}
+        data-gc={gridCell ? "1" : undefined}
         placeholder="Nama produk"
         className="w-full bg-transparent border-b border-transparent hover:border-ink/20 focus:border-ink outline-none transition-colors"
       />
@@ -954,6 +1464,7 @@ function ItemNameField({
         createPortal(
           <div
             ref={dropdownRef}
+            onMouseDown={(e) => e.preventDefault()}
             className="no-print fixed z-[999] bg-white border border-line rounded-lg shadow-lg overflow-y-auto"
             style={{
               top: pos.top,
@@ -990,10 +1501,12 @@ function UnitField({
   editable,
   value,
   onChange,
+  gridCell = false,
 }: {
   editable: boolean;
   value: string;
   onChange: (v: string) => void;
+  gridCell?: boolean;
 }) {
   const { open, setOpen, pos, inputRef, dropdownRef } = useFloatingList(
     120,
@@ -1022,6 +1535,11 @@ function UnitField({
           if (!open) setOpen(true);
         }}
         onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setOpen(false);
+        }}
+        data-gc={gridCell ? "1" : undefined}
         placeholder="Satuan"
         className="w-20 bg-transparent border-b border-transparent hover:border-ink/20 focus:border-ink outline-none transition-colors text-right"
       />
@@ -1031,6 +1549,7 @@ function UnitField({
         createPortal(
           <div
             ref={dropdownRef}
+            onMouseDown={(e) => e.preventDefault()}
             className="no-print fixed z-[999] bg-white border border-line rounded-lg shadow-lg overflow-y-auto"
             style={{
               top: pos.top,
@@ -1266,6 +1785,14 @@ function InvoiceDocument({
   updateShipTo,
   sjRows,
   updateSjItem,
+  updateGrCode,
+  showPo,
+  updatePoNumber,
+  customCols = [],
+  updateExtra,
+  addCustomCol,
+  renameCustomCol,
+  removeCustomCol,
   paged = false,
   rowStart = 0,
   rowEnd,
@@ -1283,7 +1810,9 @@ function InvoiceDocument({
   // Kepadatan: level lebih tinggi = margin/spasi lebih rapat supaya dokumen
   // yang meluber tipis muat di satu halaman.
   const D = DENSITY[density] ?? DENSITY[0];
-  const rp = ""; // padding baris lewat CSS variable --rp (lihat <style>)
+  // Padding baris lewat CSS variable --rp (lihat <style>). Garis bawah baris
+  // ada di tiap <td> (bukan di <tr>) supaya sel yang di-merge tidak tergaris.
+  const rp = "border-b border-line";
   const rowVars = {
     "--rp": `${D.row + rowExtra / 2}px`,
   } as React.CSSProperties;
@@ -1293,6 +1822,22 @@ function InvoiceDocument({
   const visibleRows: any[] = paged
     ? allRows.slice(rowStart, rowEnd ?? allRows.length)
     : allRows;
+
+  // Kolom custom. Merge (rowSpan) dihitung dari baris yang tampil di halaman
+  // ini, jadi di halaman lanjutan label otomatis diulang di baris pertama.
+  // Di editor invoice (editable) sel tidak di-merge supaya tiap baris tetap
+  // bisa diedit; merge muncul di preview / PDF / print.
+  const ccols: CustomCol[] = customCols;
+  const mergeCustom = isSJ || !editable;
+  const colSpans = ccols.map((c) =>
+    computeSpans(visibleRows.map((r: any) => getExtra(r, c.id))),
+  );
+  const colWidths = ccols.map((c) =>
+    customColWidth(
+      c.label,
+      allRows.map((r: any) => getExtra(r, c.id)),
+    ),
+  );
 
   // Mode ketuk-untuk-edit (HP). Tiap bagian dibungkus area yang bisa diketuk
   // dan diberi outline tipis. Di mode lain props-nya cuma className biasa.
@@ -1517,15 +2062,15 @@ function InvoiceDocument({
                         {dueDate}
                       </span>
                     </div>
-                    {poNumber && (
-                      <div className="flex justify-between gap-3">
-                        <span className="text-ink/40 whitespace-nowrap">
-                          No. PO
-                        </span>
-                        <span className="font-data text-ink/80 text-right whitespace-nowrap">
-                          {poNumber}
-                        </span>
-                      </div>
+                    {showPo && (
+                      <RefRow
+                        label="No. PO"
+                        value={poNumber}
+                        dottedWhenEmpty
+                        editable={editable}
+                        onChange={updatePoNumber}
+                        placeholder="Ketik No. PO"
+                      />
                     )}
                   </>
                 )}
@@ -1539,35 +2084,27 @@ function InvoiceDocument({
                         {invoiceNumber}
                       </span>
                     </div>
-                    {/* No. PO milik invoice: tampil di SJ hanya kalau diisi. */}
-                    {poNumber && (
-                      <div className="flex justify-between gap-3">
-                        <span className="text-ink/40 whitespace-nowrap">
-                          No. PO
-                        </span>
-                        <span className="font-data text-ink/80 text-right whitespace-nowrap">
-                          {poNumber}
-                        </span>
-                      </div>
+                    {/* No. PO milik invoice (satu data, sinkron dengan tab Invoice). */}
+                    {showPo && (
+                      <RefRow
+                        label="No. PO"
+                        value={poNumber}
+                        dottedWhenEmpty
+                        editable={editable}
+                        onChange={updatePoNumber}
+                        placeholder="Ketik No. PO"
+                      />
                     )}
                     {/* Kode GR milik surat jalan: SELALU tampil. Kalau kosong,
-                    diberi garis titik-titik supaya bisa ditulis tangan.
-                    borderBottom inline (aman untuk html2canvas). */}
-                    <div className="flex justify-between items-end gap-3">
-                      <span className="text-ink/40 whitespace-nowrap">
-                        Kode GR
-                      </span>
-                      <span
-                        className="font-data text-ink/80 text-right whitespace-nowrap inline-block min-w-[110px] h-4"
-                        style={
-                          grCode
-                            ? undefined
-                            : { borderBottom: "1px dotted rgba(0,0,0,0.4)" }
-                        }
-                      >
-                        {grCode}
-                      </span>
-                    </div>
+                    diberi garis titik-titik supaya bisa ditulis tangan. */}
+                    <RefRow
+                      label="Kode GR"
+                      value={grCode}
+                      dottedWhenEmpty
+                      editable={editable}
+                      onChange={updateGrCode}
+                      placeholder="Ketik kode GR"
+                    />
                   </>
                 )}
               </div>
@@ -1587,6 +2124,37 @@ function InvoiceDocument({
             <table className="w-full text-sm min-w-[480px]">
               <thead data-pg="thead">
                 <tr className="border-b border-ink/20 text-left text-xs uppercase tracking-wide text-ink/40">
+                  {ccols.map((c, ci) => (
+                    <th
+                      key={c.id}
+                      className="py-2 pr-2 whitespace-nowrap"
+                      style={{ width: `${colWidths[ci]}ch` }}
+                    >
+                      {editable && !isSJ ? (
+                        <span className="flex items-center gap-1">
+                          <input
+                            value={c.label}
+                            onChange={(e) =>
+                              renameCustomCol?.(c.id, e.target.value)
+                            }
+                            placeholder="Nama kolom"
+                            aria-label="Nama kolom"
+                            className="min-w-0 flex-1 h-4 bg-transparent border-b border-transparent hover:border-ink/20 focus:border-ink outline-none uppercase tracking-wide"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => removeCustomCol?.(c.id)}
+                            aria-label={`Hapus kolom ${c.label}`}
+                            className="no-print shrink-0 text-ink/30 hover:text-brand"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ) : (
+                        c.label
+                      )}
+                    </th>
+                  ))}
                   <th className="py-2">Produk</th>
                   <th className="py-2 text-right">
                     {isSJ ? "Qty Dikirim" : "Qty"}
@@ -1602,17 +2170,32 @@ function InvoiceDocument({
               </thead>
               <tbody style={rowVars}>
                 {isSJ
-                  ? visibleRows.map((it: any) => (
+                  ? visibleRows.map((it: any, ri: number) => (
                       <tr
                         key={it.id}
                         data-pg-row
-                        className={`border-b border-line ${!it.included ? "opacity-40" : ""}`}
+                        data-row-id={it.id}
+                        className={!it.included ? "opacity-40" : ""}
                       >
+                        {ccols.map((c, ci) =>
+                          colSpans[ci][ri] > 0 ? (
+                            <td
+                              key={c.id}
+                              rowSpan={colSpans[ci][ri]}
+                              className={`${rp} pr-2`}
+                            >
+                              <span className="block break-words">
+                                {getExtra(it, c.id)}
+                              </span>
+                            </td>
+                          ) : null,
+                        )}
                         <td className={`${rp} pr-2`}>{it.name}</td>
                         <td className={`${rp} text-right`}>
                           {editable ? (
                             <input
                               type="number"
+                              data-gc="1"
                               min={0}
                               max={it.maxAllowed}
                               value={it.shippedQty}
@@ -1657,15 +2240,37 @@ function InvoiceDocument({
                         )}
                       </tr>
                     ))
-                  : visibleRows.map((it: LineItem) => (
-                      <tr
-                        key={it.id}
-                        data-pg-row
-                        className="border-b border-line"
-                      >
+                  : visibleRows.map((it: LineItem, ri: number) => (
+                      <tr key={it.id} data-pg-row data-row-id={it.id}>
+                        {ccols.map((c, ci) =>
+                          !mergeCustom ? (
+                            <td key={c.id} className={`${rp} pr-2`}>
+                              <Field
+                                editable
+                                gridCell
+                                value={getExtra(it, c.id)}
+                                onChange={(v: string) =>
+                                  updateExtra?.(it.id, c.id, v)
+                                }
+                                placeholder={customPlaceholder(c.label)}
+                              />
+                            </td>
+                          ) : colSpans[ci][ri] > 0 ? (
+                            <td
+                              key={c.id}
+                              rowSpan={colSpans[ci][ri]}
+                              className={`${rp} pr-2`}
+                            >
+                              <span className="block break-words">
+                                {getExtra(it, c.id)}
+                              </span>
+                            </td>
+                          ) : null,
+                        )}
                         <td className={`${rp} pr-2`}>
                           <ItemNameField
                             editable={editable}
+                            gridCell
                             value={it.name}
                             onChange={(v: string) =>
                               updateItem(it.id, { name: v })
@@ -1676,6 +2281,7 @@ function InvoiceDocument({
                           <Field
                             editable={editable}
                             type="number"
+                            gridCell
                             value={String(it.qty)}
                             onChange={(v: string) =>
                               updateItem(it.id, { qty: Number(v) })
@@ -1687,6 +2293,7 @@ function InvoiceDocument({
                         <td className={`${rp} text-right`}>
                           <UnitField
                             editable={editable}
+                            gridCell
                             value={it.unit}
                             onChange={(v: string) =>
                               updateItem(it.id, { unit: v })
@@ -1700,6 +2307,7 @@ function InvoiceDocument({
                               <input
                                 type="text"
                                 inputMode="numeric"
+                                data-gc="1"
                                 value={it.price ? formatNumber(it.price) : ""}
                                 onChange={(e) =>
                                   updateItem(it.id, {
@@ -1732,14 +2340,26 @@ function InvoiceDocument({
               </tbody>
             </table>
             {editable && !isSJ && showAddRow && (
-              <button
+              <div
                 data-pg="addrow"
-                onClick={addItem}
-                className="no-print mt-2 flex items-center gap-1.5 text-xs text-ink/50 hover:text-ink"
+                className="no-print mt-2 flex items-center gap-4"
                 style={{ height: ADD_ROW_H - 8, lineHeight: "16px" }}
               >
-                <Plus className="w-3.5 h-3.5" /> Tambah baris
-              </button>
+                <button
+                  onClick={addItem}
+                  className="flex items-center gap-1.5 text-xs text-ink/50 hover:text-ink"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Tambah baris
+                </button>
+                {ccols.length < MAX_CUSTOM_COLS && (
+                  <button
+                    onClick={addCustomCol}
+                    className="flex items-center gap-1.5 text-xs text-ink/50 hover:text-ink"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Tambah kolom
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1808,7 +2428,7 @@ function InvoiceDocument({
                             height: "auto",
                             maxWidth: "none",
                             opacity: 0.88,
-                            transform: "rotate(-5deg)",
+                            transform: "none",
                           }}
                         />
                       </div>
@@ -1875,7 +2495,7 @@ function InvoiceDocument({
                               height: "auto",
                               maxWidth: "none",
                               opacity: 0.88,
-                              transform: "rotate(-5deg)",
+                              transform: "none",
                             }}
                           />
                         </div>
@@ -2118,7 +2738,7 @@ export default function InvoiceGenerator() {
   const previewPageRef = useRef<HTMLDivElement>(null);
   const mobileWrapRef = useRef<HTMLDivElement>(null);
   const mobilePageRef = useRef<HTMLDivElement>(null);
-  const [busy, setBusy] = useState<"pdf" | "share" | null>(null);
+  const [busy, setBusy] = useState<"pdf" | "share" | "export" | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
 
   // Jumlah halaman hasil paginasi per dokumen export (key = ExportDoc.key).
@@ -2236,6 +2856,17 @@ export default function InvoiceGenerator() {
   const [invoiceNumberTouched, setInvoiceNumberTouched] = useState(false);
   const [invoiceDate, setInvoiceDate] = useState(todayISO());
   const [poNumber, setPoNumber] = useState("");
+  // Baris No. PO di dokumen: default nyala, bisa dimatikan.
+  const [showPo, setShowPo] = useState(true);
+  // No. PO di Surat Jalan: default MATI (nomornya tetap satu data dengan invoice).
+  const [showSjPo, setShowSjPo] = useState(false);
+  // Kolom custom tabel item (default "Outlet").
+  const [customCols, setCustomCols] = useState<CustomCol[]>(() =>
+    DEFAULT_CUSTOM_COLS.map((c) => ({ ...c })),
+  );
+  // Kolom custom ON/OFF. OFF = disembunyikan tapi isinya tetap tersimpan.
+  const [customColsOn, setCustomColsOn] = useState(false);
+  const activeCols: CustomCol[] = customColsOn ? customCols : [];
   const [topDays, setTopDays] = useState<number | null>(7);
   const [customTopDays, setCustomTopDays] = useState<number | "">("");
   const [dueDate, setDueDate] = useState(addDaysISO(todayISO(), 7));
@@ -2297,7 +2928,8 @@ export default function InvoiceGenerator() {
         {
           id: initialShipmentId,
           seq: 1,
-          date: todayISO(),
+          date: invoiceDate,
+          dateTouched: false,
           grCode: "",
           shipTo: { ...DEFAULT_SHIP_TO },
           itemsById: {},
@@ -2313,6 +2945,16 @@ export default function InvoiceGenerator() {
     () => shipments.find((s) => s.id === activeShipmentId) ?? shipments[0],
     [shipments, activeShipmentId],
   );
+
+  // Suffix "-N" hanya muncul kalau invoice punya lebih dari satu SJ.
+  // Bagian tanggal nomor SJ mengikuti tanggal SJ-nya sendiri.
+  const sjNo = (seq?: number) =>
+    buildSuratJalanNumber(
+      invoiceNumber,
+      shipments.length > 1 ? seq : undefined,
+      shipments.find((s) => s.seq === seq)?.date,
+      invoiceDate,
+    );
 
   // Alamat tujuan milik SJ yang sedang aktif + updater-nya.
   const activeShipTo = activeShipment?.shipTo ?? DEFAULT_SHIP_TO;
@@ -2386,8 +3028,10 @@ export default function InvoiceGenerator() {
     const newShipment: Shipment = {
       id: newId,
       seq: nextSeq,
-      date: todayISO(),
+      date: invoiceDate,
+      dateTouched: false,
       grCode: "",
+      showCustomCols: latestShipment?.showCustomCols,
       // Alamat SJ baru = salinan alamat SJ terakhir (bisa diubah bebas).
       shipTo: latestShipment
         ? { ...latestShipment.shipTo }
@@ -2422,7 +3066,9 @@ export default function InvoiceGenerator() {
 
   const updateShipmentDate = (date: string) => {
     setShipments((prev) =>
-      prev.map((s) => (s.id === activeShipmentId ? { ...s, date } : s)),
+      prev.map((s) =>
+        s.id === activeShipmentId ? { ...s, date, dateTouched: true } : s,
+      ),
     );
   };
 
@@ -2430,6 +3076,231 @@ export default function InvoiceGenerator() {
     setShipments((prev) =>
       prev.map((s) => (s.id === activeShipmentId ? { ...s, grCode } : s)),
     );
+  };
+
+  // ── Autosave draft ke localStorage ───────────────────────────────────────
+  // - Hydrate SEKALI saat mount (isian + tanda tangan data URL).
+  // - Simpan 0,5 detik setelah perubahan terakhir (debounce).
+  // - Flush langsung saat `pagehide` (refresh / tutup tab) supaya perubahan
+  //   dalam jeda 0,5 detik itu tidak hilang.
+  const [hydrated, setHydrated] = useState(false);
+  const [restoredAt, setRestoredAt] = useState<number | null>(null);
+  const didHydrateRef = useRef(false);
+  const hydratedRef = useRef(false);
+  const draftDisabledRef = useRef(false); // true setelah logout
+
+  const draftData: DraftData = useMemo(
+    () => ({
+      docType,
+      customerName,
+      customer,
+      invoiceNumber,
+      invoiceNumberTouched,
+      invoiceDate,
+      poNumber,
+      showPo,
+      showSjPo,
+      customCols,
+      customColsOn,
+      topDays,
+      customTopDays,
+      dueDate,
+      items,
+      discountType,
+      discountValue,
+      shippingCost,
+      taxEnabled,
+      taxRate,
+      bank,
+      signatureUrl,
+      signerName,
+      signerTitle,
+      showStamp,
+      showLogo,
+      showMateraiBox,
+      showSjStamp,
+      showSjSignature,
+      shipments,
+      activeShipmentId,
+    }),
+    [
+      docType,
+      customerName,
+      customer,
+      invoiceNumber,
+      invoiceNumberTouched,
+      invoiceDate,
+      poNumber,
+      showPo,
+      showSjPo,
+      customCols,
+      customColsOn,
+      topDays,
+      customTopDays,
+      dueDate,
+      items,
+      discountType,
+      discountValue,
+      shippingCost,
+      taxEnabled,
+      taxRate,
+      bank,
+      signatureUrl,
+      signerName,
+      signerTitle,
+      showStamp,
+      showLogo,
+      showMateraiBox,
+      showSjStamp,
+      showSjSignature,
+      shipments,
+      activeShipmentId,
+    ],
+  );
+  const latestDraftRef = useRef(draftData);
+  latestDraftRef.current = draftData;
+
+  useEffect(() => {
+    if (didHydrateRef.current) return;
+    didHydrateRef.current = true;
+    const saved = readDraftFromStorage();
+    if (saved) {
+      const d = saved.data;
+      if (d.docType !== undefined) setDocType(d.docType);
+      if (d.customerName !== undefined) setCustomerName(d.customerName);
+      if (d.customer !== undefined) setCustomer(d.customer);
+      if (d.invoiceNumber !== undefined) setInvoiceNumber(d.invoiceNumber);
+      if (d.invoiceNumberTouched !== undefined)
+        setInvoiceNumberTouched(d.invoiceNumberTouched);
+      if (d.invoiceDate !== undefined) setInvoiceDate(d.invoiceDate);
+      if (d.poNumber !== undefined) setPoNumber(d.poNumber);
+      if (d.showPo !== undefined) setShowPo(d.showPo);
+      if (d.showSjPo !== undefined) setShowSjPo(d.showSjPo);
+      if (d.customCols !== undefined) setCustomCols(d.customCols);
+      if (d.customColsOn !== undefined) setCustomColsOn(d.customColsOn);
+      else if (d.customCols !== undefined)
+        setCustomColsOn(d.customCols.length > 0);
+      if (d.topDays !== undefined) setTopDays(d.topDays);
+      if (d.customTopDays !== undefined) setCustomTopDays(d.customTopDays);
+      if (d.dueDate !== undefined) setDueDate(d.dueDate);
+      if (d.discountType !== undefined) setDiscountType(d.discountType);
+      if (d.discountValue !== undefined) setDiscountValue(d.discountValue);
+      if (d.shippingCost !== undefined) setShippingCost(d.shippingCost);
+      if (d.taxEnabled !== undefined) setTaxEnabled(d.taxEnabled);
+      if (d.taxRate !== undefined) setTaxRate(d.taxRate);
+      if (d.bank !== undefined) setBank(d.bank);
+      if (d.signatureUrl !== undefined) setSignatureUrl(d.signatureUrl);
+      if (d.signerName !== undefined) setSignerName(d.signerName);
+      if (d.signerTitle !== undefined) setSignerTitle(d.signerTitle);
+      if (d.showStamp !== undefined) setShowStamp(d.showStamp);
+      if (d.showLogo !== undefined) setShowLogo(d.showLogo);
+      if (d.showMateraiBox !== undefined) setShowMateraiBox(d.showMateraiBox);
+      if (d.showSjStamp !== undefined) setShowSjStamp(d.showSjStamp);
+      if (d.showSjSignature !== undefined)
+        setShowSjSignature(d.showSjSignature);
+      const restoredItems = d.items ?? items;
+      if (d.items) setItems(d.items);
+      if (d.shipments) {
+        setShipments(recalcShipments(d.shipments, restoredItems));
+        setActiveShipmentId(
+          d.shipments.some((sh) => sh.id === d.activeShipmentId)
+            ? (d.activeShipmentId as string)
+            : d.shipments[0].id,
+        );
+      }
+      if (!isDraftBlank(d)) setRestoredAt(saved.savedAt);
+    }
+    // Semua setState di atas ikut batch yang sama dengan ini, jadi autosave
+    // pertama selalu memakai state hasil pemulihan (bukan nilai default).
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    hydratedRef.current = true;
+    const t = window.setTimeout(() => {
+      if (!draftDisabledRef.current) saveDraftToStorage(draftData);
+    }, DRAFT_SAVE_DELAY);
+    return () => window.clearTimeout(t);
+  }, [hydrated, draftData]);
+
+  useEffect(() => {
+    const flush = () => {
+      if (!hydratedRef.current || draftDisabledRef.current) return;
+      saveDraftToStorage(latestDraftRef.current);
+    };
+    // visibilitychange: cadangan untuk HP, di mana pagehide tidak selalu
+    // terpanggil saat tab dibuang / aplikasi ditutup.
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  // Kosongkan isian dokumen untuk invoice baru. Pengaturan yang biasanya
+  // sama antar invoice (rekening, tanda tangan, nama penandatangan, cap,
+  // logo) tetap dipakai.
+  const resetInvoice = () => {
+    const today = todayISO();
+    const freshItems: LineItem[] = [
+      { id: uid(), name: "", unit: "pcs", qty: 1, price: 0 },
+    ];
+    const shipmentId = uid();
+    setDocType("invoice");
+    setActiveSidebarTab("customer");
+    setCustomerName("");
+    setCustomer({ address: "", phone: "", email: "" });
+    setInvoiceNumber(autoInvoiceNumber(""));
+    setInvoiceNumberTouched(false);
+    setInvoiceDate(today);
+    setPoNumber("");
+    setShowPo(true);
+    setShowSjPo(false);
+    // Kolom custom kembali ke default (tidak ada kolom, saklar OFF).
+    setCustomCols(DEFAULT_CUSTOM_COLS.map((c) => ({ ...c })));
+    setCustomColsOn(false);
+    setTopDays(7);
+    setCustomTopDays("");
+    setDueDate(addDaysISO(today, 7));
+    setItems(freshItems);
+    setDiscountType("percent");
+    setDiscountValue(0);
+    setShippingCost(0);
+    setTaxEnabled(false);
+    setTaxRate(11);
+    setShowMateraiBox(false);
+    setShipments(
+      recalcShipments(
+        [
+          {
+            id: shipmentId,
+            seq: 1,
+            date: today,
+            dateTouched: false,
+            grCode: "",
+            shipTo: { ...DEFAULT_SHIP_TO },
+            itemsById: {},
+          },
+        ],
+        freshItems,
+      ),
+    );
+    setActiveShipmentId(shipmentId);
+    setShareNotice(null);
+    setRestoredAt(null);
+    resetBundle();
+  };
+
+  // Tombol "Invoice Baru": langsung reset kalau memang masih kosong,
+  // selain itu minta konfirmasi dulu.
+  const requestNewInvoice = () => {
+    if (isDraftBlank(draftData)) resetInvoice();
+    else setConfirm({ kind: "newInvoice" });
   };
 
   const subtotal = items.reduce((sum, it) => sum + it.qty * it.price, 0);
@@ -2451,10 +3322,7 @@ export default function InvoiceGenerator() {
   const showMateraiNotice = docType === "invoice" && needsMaterai;
   const showPpnNotice = docType === "invoice" && taxEnabled && taxAmount > 0;
 
-  const suratJalanNumber = buildSuratJalanNumber(
-    invoiceNumber,
-    activeShipment?.seq,
-  );
+  const suratJalanNumber = sjNo(activeShipment?.seq);
   const documentDate =
     docType === "suratJalan"
       ? (activeShipment?.date ?? invoiceDate)
@@ -2701,7 +3569,8 @@ export default function InvoiceGenerator() {
 
   const handleCustomerNameChange = (name: string) => {
     setCustomerName(name);
-    if (!invoiceNumberTouched) setInvoiceNumber(autoInvoiceNumber(name));
+    if (!invoiceNumberTouched)
+      setInvoiceNumber(autoInvoiceNumber(name, invoiceDate));
   };
 
   const handleTopChange = (days: number | null) => {
@@ -2718,6 +3587,18 @@ export default function InvoiceGenerator() {
 
   const handleInvoiceDateChange = (date: string) => {
     setInvoiceDate(date);
+    // Nomor invoice otomatis mengikuti tanggal invoice (kecuali sudah diketik
+    // manual). Inisial dan angka acaknya dipertahankan.
+    if (!invoiceNumberTouched && isValidISO(date)) {
+      setInvoiceNumber(
+        (prev) =>
+          syncDateInNumber(prev, date) ?? autoInvoiceNumber(customerName, date),
+      );
+    }
+    // SJ yang tanggalnya belum diubah manual ikut tanggal invoice.
+    setShipments((prev) =>
+      prev.map((s) => (s.dateTouched ? s : { ...s, date })),
+    );
     if (topDays !== null) setDueDate(addDaysISO(date, topDays));
     else if (customTopDays !== "" && !isNaN(customTopDays))
       setDueDate(addDaysISO(date, customTopDays));
@@ -2741,11 +3622,81 @@ export default function InvoiceGenerator() {
     }
   };
 
+  // Baris baru menyalin nilai kolom custom dari baris di atasnya, jadi
+  // outlet yang sama otomatis lanjut (dan nanti ter-merge di dokumen).
+  const newItemLike = (prev: LineItem | undefined, id = uid()): LineItem => ({
+    id,
+    name: "",
+    unit: "pcs",
+    qty: 1,
+    price: 0,
+    extras: prev?.extras ? { ...prev.extras } : undefined,
+  });
   const addItem = () =>
-    setItems((prev) => [
-      ...prev,
-      { id: uid(), name: "", unit: "pcs", qty: 1, price: 0 },
-    ]);
+    setItems((prev) => [...prev, newItemLike(prev[prev.length - 1])]);
+
+  // Ubah nilai kolom custom. Baris di bawahnya yang berurutan dan nilainya
+  // sama dengan nilai lama ikut berubah (mengedit baris paling atas sebuah
+  // grup = mengubah seluruh grup). Baris di atasnya tidak tersentuh.
+  const updateItemExtra = (id: string, colId: string, value: string) =>
+    setItems((prev) => {
+      const i = prev.findIndex((it) => it.id === id);
+      if (i < 0) return prev;
+      const old = getExtra(prev[i], colId);
+      if (old === value) return prev;
+      let end = i + 1;
+      while (end < prev.length && getExtra(prev[end], colId) === old) end++;
+      return prev.map((it, k) =>
+        k >= i && k < end
+          ? { ...it, extras: { ...(it.extras ?? {}), [colId]: value } }
+          : it,
+      );
+    });
+
+  // Tambah kolom (dari kanvas atau sidebar). Kolom pertama otomatis "Outlet",
+  // berikutnya "Kolom N"; semuanya bisa diganti namanya.
+  const addCustomCol = () => {
+    setCustomColsOn(true);
+    setCustomCols((prev) => {
+      if (prev.length >= MAX_CUSTOM_COLS) return prev;
+      const taken = prev.some(
+        (c) => c.label.trim().toLowerCase() === DEFAULT_CUSTOM_COL_NAME.toLowerCase(),
+      );
+      return [
+        ...prev,
+        {
+          id: uid(),
+          label: taken ? `Kolom ${prev.length + 1}` : DEFAULT_CUSTOM_COL_NAME,
+        },
+      ];
+    });
+  };
+  // Saklar ON/OFF kolom custom. ON tanpa kolom = langsung muncul "Outlet".
+  const toggleCustomCols = (on: boolean) => {
+    if (on && customCols.length === 0) addCustomCol();
+    else setCustomColsOn(on);
+  };
+  const renameCustomCol = (id: string, label: string) =>
+    setCustomCols((prev) => prev.map((c) => (c.id === id ? { ...c, label } : c)));
+  const removeCustomCol = (id: string) => {
+    if (customCols.length <= 1) setCustomColsOn(false);
+    setCustomCols((prev) => prev.filter((c) => c.id !== id));
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it.extras || !(id in it.extras)) return it;
+        const { [id]: _drop, ...rest } = it.extras;
+        return { ...it, extras: rest };
+      }),
+    );
+  };
+
+  // Toggle kolom custom per Surat Jalan (default ON).
+  const setShipmentCustomCols = (on: boolean) =>
+    setShipments((prev) =>
+      prev.map((s) =>
+        s.id === activeShipmentId ? { ...s, showCustomCols: on } : s,
+      ),
+    );
   const updateItem = (id: string, patch: Partial<LineItem>) =>
     setItems((prev) =>
       prev.map((it) => (it.id === id ? { ...it, ...patch } : it)),
@@ -2759,15 +3710,142 @@ export default function InvoiceGenerator() {
         : [{ id: uid(), name: "", unit: "pcs", qty: 1, price: 0 }],
     );
 
-  const handleSignatureUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  // ── Navigasi keyboard ala Excel di tabel (canvas desktop) ────────────────
+  // Tab / Shift+Tab: pindah sel ke kanan / kiri (di ujung baris lanjut ke
+  // baris berikutnya). Enter / Shift+Enter: turun / naik satu baris; setelah
+  // mengetik dengan Tab, Enter kembali ke kolom tempat Tab dimulai (seperti
+  // Excel). Di baris terakhir invoice, Enter / Tab di sel terakhir menambah
+  // baris baru (asal baris terakhir tidak kosong). Hanya aktif di sel bertanda
+  // data-gc; Enter di kolom Kode GR / alamat tetap berarti baris baru teks.
+  const gridStartColRef = useRef<number | null>(null);
+  const gridProgrammaticRef = useRef(false);
+
+  const focusGridEl = (el: HTMLElement | null | undefined) => {
+    if (!el) return;
+    gridProgrammaticRef.current = true;
+    el.focus();
+    if (el instanceof HTMLInputElement) {
+      try {
+        el.select();
+      } catch {
+        // tipe input tertentu tidak mendukung select()
+      }
+    }
+    gridProgrammaticRef.current = false;
+  };
+
+  // Baris baru belum ada di DOM sampai React + paginasi selesai render,
+  // jadi fokus dicoba ulang per frame (maks. ~12 frame).
+  const focusGridCellById = (rowId: string, col: number, tries = 0) => {
+    const row = pageRef.current?.querySelector<HTMLElement>(
+      `tr[data-row-id="${rowId}"]`,
+    );
+    const cell = row?.querySelectorAll<HTMLElement>("[data-gc]")[col];
+    if (cell) {
+      focusGridEl(cell);
+      return;
+    }
+    if (tries < 12)
+      requestAnimationFrame(() => focusGridCellById(rowId, col, tries + 1));
+  };
+
+  const addItemAndFocus = (col: number) => {
+    const id = uid();
+    setItems((prev) => [...prev, newItemLike(prev[prev.length - 1], id)]);
+    requestAnimationFrame(() => focusGridCellById(id, col));
+  };
+
+  const handleGridFocus = () => {
+    // Fokus dari klik / sentuhan memutus rantai Tab -> Enter.
+    if (!gridProgrammaticRef.current) gridStartColRef.current = null;
+  };
+
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Tab" && e.key !== "Enter") return;
+    if (e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target as HTMLElement;
+    if (!target.hasAttribute || !target.hasAttribute("data-gc")) return;
+    const rowEl = target.closest<HTMLElement>("tr[data-pg-row]");
+    if (!rowEl) return;
+
+    // Semua baris dari semua halaman canvas (urutan DOM = urutan item).
+    const rows = Array.from(
+      e.currentTarget.querySelectorAll<HTMLElement>("tr[data-pg-row]"),
+    );
+    const cellsOf = (row: HTMLElement | undefined) =>
+      row ? Array.from(row.querySelectorAll<HTMLElement>("[data-gc]")) : [];
+    const r = rows.indexOf(rowEl);
+    const cols = cellsOf(rowEl);
+    const c = cols.indexOf(target);
+    if (r < 0 || c < 0) return;
+
+    const back = e.shiftKey;
+    const isInvoice = docType === "invoice";
+    const lastItem = items[items.length - 1];
+    const canAddRow = isInvoice && !!lastItem && !isBlankItem(lastItem);
+
+    if (e.key === "Tab") {
+      let nr = r;
+      let nc = c + (back ? -1 : 1);
+      if (nc >= cols.length) {
+        nr = r + 1;
+        nc = 0;
+      } else if (nc < 0) {
+        nr = r - 1;
+        nc = -1; // = sel terakhir di baris sebelumnya
+      }
+      if (nr < 0) return; // keluar dari tabel: Tab biasa
+      if (nr >= rows.length) {
+        if (!isInvoice) return; // surat jalan: keluar dari tabel
+        e.preventDefault();
+        if (canAddRow) addItemAndFocus(0);
+        return;
+      }
+      e.preventDefault();
+      if (gridStartColRef.current === null && !back) gridStartColRef.current = c;
+      const next = cellsOf(rows[nr]);
+      focusGridEl(nc === -1 ? next[next.length - 1] : next[nc]);
+      return;
+    }
+
+    // Enter / Shift+Enter
+    e.preventDefault();
+    const col = back ? c : (gridStartColRef.current ?? c);
+    gridStartColRef.current = null;
+    const nr = r + (back ? -1 : 1);
+    if (nr < 0) return;
+    if (nr >= rows.length) {
+      if (canAddRow) addItemAndFocus(col);
+      return;
+    }
+    const next = cellsOf(rows[nr]);
+    focusGridEl(next[Math.min(col, next.length - 1)]);
+  };
+
+  // Tanda tangan disimpan sebagai data URL (resize maks. 400px), bukan blob:
+  // URL, supaya tetap ada setelah refresh dan ikut tersimpan di draft.
+  const handleSignatureUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = ""; // supaya file yang sama bisa dipilih ulang
     if (!file) return;
-    setSignatureUrl(URL.createObjectURL(file));
+    try {
+      setSignatureUrl(await resizeImageToDataUrl(file, SIGNATURE_MAX_PX));
+    } catch {
+      // file bukan gambar yang valid — abaikan, tanda tangan lama tetap
+    }
   };
 
   const handleLogout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
+    // Draft di browser ini ikut dihapus saat keluar (data customer tidak
+    // boleh tertinggal di perangkat), dan autosave dimatikan supaya flush
+    // `pagehide` saat pindah halaman tidak menulisnya lagi.
+    draftDisabledRef.current = true;
+    clearDraftStorage();
     try {
       await fetch("/api/admin/logout", { method: "POST" });
     } finally {
@@ -2782,6 +3860,7 @@ export default function InvoiceGenerator() {
     setConfirm(null);
     if (!c) return;
     if (c.kind === "logout") handleLogout();
+    else if (c.kind === "newInvoice") resetInvoice();
     else removeShipment(c.id);
   };
   const confirmShipment =
@@ -2792,12 +3871,18 @@ export default function InvoiceGenerator() {
   // ── Template pesan share — disusun dari blok sesuai dokumen yang ikut
   // terkirim (exportDocs). Salam ngikutin jam perangkat saat pesan dibuat.
   // Sapaan sengaja "Bapak/Ibu" saja (tanpa nama perusahaan). ─────────────
+  // Daftar No. PO yang ikut tampil (kosong kalau toggle dimatikan).
+  const poRefs = showPo ? splitRefs(poNumber) : [];
+  // No. PO untuk Surat Jalan punya toggle sendiri (default mati).
+  const sjPoRefs = showSjPo ? splitRefs(poNumber) : [];
+
   const buildSjBlock = (s: Shipment) => {
     const lines = [
-      `Surat jalan ${buildSuratJalanNumber(invoiceNumber, s.seq)}`,
+      `Surat jalan ${sjNo(s.seq)}`,
       `Tanggal kirim: ${formatDateID(s.date)}`,
     ];
-    if (s.grCode.trim()) lines.push(`Kode GR: ${s.grCode.trim()}`);
+    const grs = splitRefs(s.grCode);
+    if (grs.length) lines.push(`Kode GR: ${grs.join(", ")}`);
     if (!s.shipTo.sameAsCustomer) {
       const dest = [s.shipTo.name, s.shipTo.address]
         .map((v) => v.trim().replace(/\s*\n\s*/g, ", "))
@@ -2817,7 +3902,7 @@ export default function InvoiceGenerator() {
 
     const invoiceBlock = [
       `Tanggal invoice: ${formatDateID(invoiceDate)}`,
-      ...(poNumber.trim() ? [`No. PO: ${poNumber.trim()}`] : []),
+      ...(poRefs.length ? [`No. PO: ${poRefs.join(", ")}`] : []),
       `Total tagihan: ${currency(grandTotal)}`,
       `Termin: ${topLabel}`,
       `Jatuh tempo: ${formatDateID(dueDate)}`,
@@ -2839,20 +3924,19 @@ export default function InvoiceGenerator() {
     // Surat jalan saja (perilaku lama).
     if (!hasInvoice) {
       const s = sjList[0] ?? activeShipment;
-      const sjNo = buildSuratJalanNumber(invoiceNumber, s?.seq);
-      const grLine = s?.grCode.trim() ? `Kode GR: ${s.grCode.trim()}` : "";
+      const sjNumber = sjNo(s?.seq);
+      const grList = splitRefs(s?.grCode ?? "");
+      const grLine = grList.length ? `Kode GR: ${grList.join(", ")}` : "";
       return [
         head,
-        `Berikut kami kirimkan surat jalan ${sjNo} (ref. invoice ${invoiceNumber}) untuk pengiriman tanggal ${formatDateID(s?.date ?? documentDate)}.`,
+        `Berikut kami kirimkan surat jalan ${sjNumber} (ref. invoice ${invoiceNumber}) untuk pengiriman tanggal ${formatDateID(s?.date ?? documentDate)}.`,
         ...(grLine ? [grLine] : []),
         "Surat jalan terlampir dalam PDF. Mohon dicek saat barang diterima, Pak/Bu, terima kasih.",
       ].join("\n\n");
     }
 
     // Gabungan: invoice + satu atau lebih surat jalan.
-    const sjNumbers = sjList.map((s) =>
-      buildSuratJalanNumber(invoiceNumber, s.seq),
-    );
+    const sjNumbers = sjList.map((s) => sjNo(s.seq));
     const attachLine =
       fileCount > 1
         ? `Seluruh dokumen terlampir dalam ${fileCount} file PDF.`
@@ -2914,11 +3998,11 @@ export default function InvoiceGenerator() {
     const html2canvas = (await import("html2canvas")).default;
     await waitForImages(el);
     const canvas = await html2canvas(el, {
-      scale: 2,
+      scale: 1.5,
       useCORS: true,
       backgroundColor: "#ffffff",
     });
-    const imgData = canvas.toDataURL("image/png");
+    const imgData = canvas.toDataURL("image/jpeg", 0.82);
     const pageWidth = 210;
     const pageHeight = 297;
     let w = pageWidth;
@@ -2928,7 +4012,16 @@ export default function InvoiceGenerator() {
       w = (canvas.width * imgHeight) / canvas.height;
     }
     if (!isFirst) pdf.addPage();
-    pdf.addImage(imgData, "PNG", (pageWidth - w) / 2, 0, w, imgHeight);
+    pdf.addImage(
+      imgData,
+      "JPEG",
+      (pageWidth - w) / 2,
+      0,
+      w,
+      imgHeight,
+      undefined,
+      "FAST",
+    );
   };
 
   const pagesOf = (el: HTMLElement) =>
@@ -2962,7 +4055,7 @@ export default function InvoiceGenerator() {
     if (targets.length === 0) return [];
 
     if (mergeActive) {
-      const pdf = new jsPDF("p", "mm", "a4");
+      const pdf = new jsPDF("p", "mm", "a4", true);
       let first = true;
       for (const t of targets) {
         for (const page of pagesOf(t.el)) {
@@ -2975,7 +4068,7 @@ export default function InvoiceGenerator() {
 
     const built: BuiltPdf[] = [];
     for (const { d, el } of targets) {
-      const pdf = new jsPDF("p", "mm", "a4");
+      const pdf = new jsPDF("p", "mm", "a4", true);
       let first = true;
       for (const page of pagesOf(el)) {
         await addPageToPdf(pdf, page, first);
@@ -3016,6 +4109,147 @@ export default function InvoiceGenerator() {
         // Jeda antar download supaya browser tidak menelan file berikutnya.
         if (i < built.length - 1) await wait(400);
       }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // ── Export data (Excel). Mengikuti exportDocs, jadi centang
+  // "Sertakan ..." berlaku sama seperti PDF. Satu file, satu sheet per
+  // dokumen. ─────────────────────────────────────────────────────────────
+  // Kolom custom di Excel: tepat setelah kolom "No", nilai diisi di SETIAP
+  // baris (tanpa merge) supaya aman untuk filter / sort / pivot.
+  const buildInvoiceRows = (): Cell[][] => {
+    const cc = activeCols;
+    const pad = cc.map(() => "" as Cell);
+    const rows: Cell[][] = [
+      ["INVOICE"],
+      ["No. Invoice", invoiceNumber],
+      ["Tanggal", formatDateID(invoiceDate)],
+      ["Customer", customerName],
+      ["Alamat", oneLine(customer.address)],
+    ];
+    const po = poRefs;
+    if (po.length) rows.push(["No. PO", po.join(", ")]);
+    rows.push(["Termin", topLabel], ["Jatuh tempo", formatDateID(dueDate)], []);
+    rows.push([
+      "No",
+      ...cc.map((c) => c.label),
+      "Produk",
+      "Qty",
+      "Satuan",
+      "Harga",
+      "Subtotal",
+    ]);
+    items
+      .filter((it) => it.name.trim() || it.price > 0)
+      .forEach((it, i) =>
+        rows.push([
+          i + 1,
+          ...cc.map((c) => getExtra(it, c.id)),
+          it.name,
+          it.qty,
+          it.unit,
+          it.price,
+          it.qty * it.price,
+        ]),
+      );
+    rows.push([]);
+    rows.push(["", ...pad, "", "", "", "Subtotal", subtotal]);
+    if (discountAmount > 0)
+      rows.push(["", ...pad, "", "", "", "Diskon", -discountAmount]);
+    if (taxAmount > 0)
+      rows.push(["", ...pad, "", "", "", `PPN ${taxRate}%`, taxAmount]);
+    if (shippingCost > 0)
+      rows.push(["", ...pad, "", "", "", "Ongkir", shippingCost]);
+    rows.push(["", ...pad, "", "", "", "Total", grandTotal]);
+    return rows;
+  };
+
+  const buildSjRows = (s: Shipment): Cell[][] => {
+    const t = s.shipTo;
+    const cc = s.showCustomCols === false ? [] : activeCols;
+    const rows: Cell[][] = [
+      ["SURAT JALAN"],
+      ["No. Surat Jalan", sjNo(s.seq)],
+      ["Ref. Invoice", invoiceNumber],
+      ["Tanggal kirim", formatDateID(s.date)],
+    ];
+    const po = sjPoRefs;
+    if (po.length) rows.push(["No. PO", po.join(", ")]);
+    const gr = splitRefs(s.grCode);
+    if (gr.length) rows.push(["Kode GR", gr.join(", ")]);
+    rows.push(["Kirim ke", t.sameAsCustomer ? customerName : t.name]);
+    rows.push([
+      "Alamat",
+      oneLine(t.sameAsCustomer ? customer.address : t.address),
+    ]);
+    rows.push([]);
+    rows.push([
+      "No",
+      ...cc.map((c) => c.label),
+      "Produk",
+      "Qty Dikirim",
+      "Satuan",
+      "Qty Pesanan",
+      "Sisa Belum Dikirim",
+    ]);
+    computeSjRows(items, shipments, s)
+      .filter((r) => r.included && r.shippedQty > 0)
+      .forEach((r, i) =>
+        rows.push([
+          i + 1,
+          ...cc.map((c) => getExtra(r, c.id)),
+          r.name,
+          r.shippedQty,
+          r.unit,
+          r.qty,
+          r.remainingAfterThis,
+        ]),
+      );
+    return rows;
+  };
+
+  const docRows = (d: ExportDoc): Cell[][] =>
+    d.kind === "invoice" ? buildInvoiceRows() : buildSjRows(d.shipment!);
+
+  const handleExportExcel = async () => {
+    if (exportDocs.length === 0) return;
+    setBusy("export");
+    try {
+      const XLSX = await import("xlsx");
+      const wb = XLSX.utils.book_new();
+      exportDocs.forEach((d) => {
+        const ws = XLSX.utils.aoa_to_sheet(docRows(d));
+        const nCustom =
+          d.kind === "invoice"
+            ? activeCols.length
+            : d.shipment?.showCustomCols === false
+              ? 0
+              : activeCols.length;
+        ws["!cols"] = [
+          { wch: 16 },
+          ...Array.from({ length: nCustom }, () => ({ wch: 20 })),
+          { wch: 42 },
+          { wch: 12 },
+          { wch: 10 },
+          { wch: 16 },
+          { wch: 18 },
+        ];
+        const name =
+          d.kind === "invoice" ? "Invoice" : `SJ ${d.shipment?.seq ?? ""}`.trim();
+        XLSX.utils.book_append_sheet(wb, ws, name);
+      });
+      const out = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+      const base =
+        exportDocs.length > 1
+          ? invoiceNumber
+          : exportDocs[0].fileName.replace(/\.pdf$/i, "");
+      downloadFile(
+        new File([out], `${base}.xlsx`, {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }),
+      );
     } finally {
       setBusy(null);
     }
@@ -3111,14 +4345,28 @@ export default function InvoiceGenerator() {
         setInvoiceNumber(v);
         setInvoiceNumberTouched(true);
       },
-      suratJalanNumber: buildSuratJalanNumber(invoiceNumber, shipment?.seq),
+      suratJalanNumber: sjNo(shipment?.seq),
       documentDate: formatDateID(
         isSJ ? (shipment?.date ?? invoiceDate) : invoiceDate,
       ),
       dueDate: formatDateID(dueDate),
       topLabel,
-      poNumber: poNumber.trim(),
-      grCode: (shipment?.grCode ?? "").trim(),
+      // Tidak di-trim: nilai yang sama dipakai textarea di canvas.
+      // Invoice dan Surat Jalan punya toggle tampil sendiri-sendiri.
+      poNumber: (isSJ ? showSjPo : showPo) ? poNumber : "",
+      showPo: isSJ ? showSjPo : showPo,
+      updatePoNumber: setPoNumber,
+      // Kolom custom: SJ ikut invoice kecuali toggle SJ itu dimatikan.
+      customCols:
+        isSJ && shipment?.showCustomCols === false ? [] : activeCols,
+      updateExtra: updateItemExtra,
+      addCustomCol,
+      renameCustomCol,
+      removeCustomCol,
+      // Tidak di-trim: nilai yang sama dipakai textarea di canvas, dan
+      // splitRefs sudah membuang spasi tepi / baris kosong saat ditampilkan.
+      grCode: shipment?.grCode ?? "",
+      updateGrCode: updateShipmentGrCode,
       items,
       updateItem,
       removeItem,
@@ -3160,7 +4408,7 @@ export default function InvoiceGenerator() {
   const makeSjDoc = (s: Shipment): ExportDoc => ({
     key: `sj-${s.id}`,
     kind: "suratJalan",
-    fileName: `${buildSuratJalanNumber(invoiceNumber, s.seq)}.pdf`,
+    fileName: `${sjNo(s.seq)}.pdf`,
     shipment: s,
     props: buildDocProps("suratJalan", s),
   });
@@ -3382,24 +4630,36 @@ export default function InvoiceGenerator() {
         )}
       </div>
 
-      {/* PDF + Print: 2 kolom, label menunjukkan jumlah file/halaman. */}
-      <div className="grid grid-cols-2 gap-2">
+      {/* PDF + Print + Excel: satu baris 3 kolom (ikon di atas, label di
+          bawah). Label PDF/Print menunjukkan jumlah file/halaman. Excel =
+          1 file, sheet per dokumen. */}
+      <div className="grid grid-cols-3 gap-2">
         <button
           onClick={handleDownloadPdf}
           disabled={busy === "pdf"}
-          className="min-w-0 flex items-center justify-center gap-1.5 rounded-lg border border-line px-2 py-2.5 text-xs font-medium text-ink/80 hover:bg-sand hover:border-ink/30 transition-colors disabled:opacity-60"
+          className="min-w-0 flex flex-col items-center justify-center gap-1 rounded-lg border border-line px-1 py-2 text-[11px] leading-tight font-medium text-ink/80 hover:bg-sand hover:border-ink/30 transition-colors disabled:opacity-60"
         >
-          <Download className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">
+          <Download className="w-4 h-4 shrink-0" />
+          <span className="text-center break-words">
             {busy === "pdf" ? "Memproses…" : pdfLabel}
           </span>
         </button>
         <button
           onClick={handlePrint}
-          className="min-w-0 flex items-center justify-center gap-1.5 rounded-lg border border-line px-2 py-2.5 text-xs font-medium text-ink/80 hover:bg-sand hover:border-ink/30 transition-colors"
+          className="min-w-0 flex flex-col items-center justify-center gap-1 rounded-lg border border-line px-1 py-2 text-[11px] leading-tight font-medium text-ink/80 hover:bg-sand hover:border-ink/30 transition-colors"
         >
-          <Printer className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{printLabel}</span>
+          <Printer className="w-4 h-4 shrink-0" />
+          <span className="text-center break-words">{printLabel}</span>
+        </button>
+        <button
+          onClick={handleExportExcel}
+          disabled={busy === "export"}
+          className="min-w-0 flex flex-col items-center justify-center gap-1 rounded-lg border border-line px-1 py-2 text-[11px] leading-tight font-medium text-ink/80 hover:bg-sand hover:border-ink/30 transition-colors disabled:opacity-60"
+        >
+          <FileSpreadsheet className="w-4 h-4 shrink-0" />
+          <span className="text-center break-words">
+            {busy === "export" ? "Memproses…" : "Excel"}
+          </span>
         </button>
       </div>
 
@@ -3464,6 +4724,49 @@ export default function InvoiceGenerator() {
           Logo dimatikan — kop tetap menampilkan nama &quot;Makmur
           A3&apos;S&quot; dalam bentuk teks.
         </p>
+      )}
+    </div>
+  );
+
+  // Blok No. PO di sidebar / sheet: toggle tampil + daftar nomor. Satu data
+  // untuk tab Invoice dan Surat Jalan, dan sinkron dengan canvas.
+  // Nomornya satu data; toggle "tampilkan" terpisah: Invoice default nyala,
+  // Surat Jalan default mati.
+  const poOn = docType === "suratJalan" ? showSjPo : showPo;
+  const poFieldUi = (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <label className="text-xs font-medium text-ink/60">No. PO</label>
+        <label className="flex items-center gap-2 min-h-10 lg:min-h-0 text-xs text-ink/60 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={poOn}
+            onChange={(e) =>
+              docType === "suratJalan"
+                ? setShowSjPo(e.target.checked)
+                : setShowPo(e.target.checked)
+            }
+            className="w-5 h-5 lg:w-4 lg:h-4 accent-ink"
+          />
+          Tampilkan di {docType === "suratJalan" ? "surat jalan" : "invoice"}
+        </label>
+      </div>
+      {poOn && (
+        <>
+          <textarea
+            value={poNumber}
+            onChange={(e) =>
+              setPoNumber(e.target.value.replace(/[,;]/g, "\n"))
+            }
+            onBlur={() => {
+              const clean = splitRefs(poNumber).join("\n");
+              if (clean !== poNumber) setPoNumber(clean);
+            }}
+            placeholder={"Nomor PO dari customer\nSatu nomor per baris"}
+            rows={2}
+            className="w-full border border-line rounded-lg px-3 py-2 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow resize-none mt-1"
+          />
+        </>
       )}
     </div>
   );
@@ -3649,7 +4952,9 @@ export default function InvoiceGenerator() {
                 <button
                   type="button"
                   onClick={() => {
-                    setInvoiceNumber(autoInvoiceNumber(customerName));
+                    setInvoiceNumber(
+                      autoInvoiceNumber(customerName, invoiceDate),
+                    );
                     setInvoiceNumberTouched(false);
                   }}
                   className="flex items-center gap-1 min-h-10 lg:min-h-0 pl-3 text-[11px] text-ink/40 hover:text-ink"
@@ -3734,17 +5039,7 @@ export default function InvoiceGenerator() {
                   )}
                 </div>
               </div>
-              <div>
-                <label className="text-xs font-medium text-ink/60">
-                  No. PO (opsional)
-                </label>
-                <input
-                  value={poNumber}
-                  onChange={(e) => setPoNumber(e.target.value)}
-                  placeholder="Nomor PO dari customer"
-                  className="w-full border border-line rounded-lg px-3 py-2 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow mt-1"
-                />
-              </div>
+              {poFieldUi}
             </>
           ) : (
             <>
@@ -3778,15 +5073,17 @@ export default function InvoiceGenerator() {
                   className="w-full border border-line rounded-lg px-3 py-2 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow mt-1"
                 />
               </div>
+              {poFieldUi}
               <div>
                 <label className="text-xs font-medium text-ink/60">
                   Kode GR (opsional)
                 </label>
-                <input
+                <textarea
                   value={activeShipment?.grCode ?? ""}
                   onChange={(e) => updateShipmentGrCode(e.target.value)}
-                  placeholder="Good Receipt / kode penerimaan barang"
-                  className="w-full border border-line rounded-lg px-3 py-2 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow mt-1"
+                  placeholder={"Good Receipt / kode penerimaan barang\nBoleh lebih dari satu: satu per baris atau pisahkan dengan koma"}
+                  rows={2}
+                  className="w-full border border-line rounded-lg px-3 py-2 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow resize-none mt-1"
                 />
                 <p className="text-[11px] text-ink/40 mt-1">
                   Kode penerimaan dari customer. Diisi per pengiriman, jadi tiap
@@ -3830,6 +5127,21 @@ export default function InvoiceGenerator() {
             </label>
             {shipmentChips}
           </div>
+
+          {activeCols.length > 0 && (
+            <label className="flex items-start gap-2 text-xs text-ink/70 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={activeShipment?.showCustomCols !== false}
+                onChange={(e) => setShipmentCustomCols(e.target.checked)}
+                className="w-5 h-5 lg:w-4 lg:h-4 mt-0.5 accent-ink"
+              />
+              <span>
+                Tampilkan kolom custom ({activeCols.map((c) => c.label).join(", ")})
+                di SJ ini
+              </span>
+            </label>
+          )}
 
           {docProps.sjRows.length === 0 ||
           items.every((it) => !it.name.trim()) ? (
@@ -3906,6 +5218,48 @@ export default function InvoiceGenerator() {
       {docType === "invoice" && activeSidebarTab === "item" && (
         <>
           <SidebarSectionHeader icon={Package} label="Item & Harga" />
+
+          {/* Kolom custom: default OFF. ON = muncul kolom "Outlet". */}
+          <div className="flex flex-col gap-2 border border-line rounded-lg p-2.5">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <SidebarSubLabel>Kolom custom (mis. Outlet)</SidebarSubLabel>
+              <input
+                type="checkbox"
+                checked={customColsOn}
+                onChange={(e) => toggleCustomCols(e.target.checked)}
+                className="w-5 h-5 lg:w-4 lg:h-4 accent-ink"
+              />
+            </label>
+            {customColsOn &&
+              customCols.map((c) => (
+              <div key={c.id} className="flex items-center gap-2">
+                <input
+                  value={c.label}
+                  onChange={(e) => renameCustomCol(c.id, e.target.value)}
+                  placeholder="Nama kolom"
+                  className="flex-1 min-w-0 border border-line rounded-lg px-2.5 py-1.5 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow"
+                />
+                <button
+                  type="button"
+                  onClick={() => removeCustomCol(c.id)}
+                  aria-label={`Hapus kolom ${c.label}`}
+                  className="shrink-0 w-11 h-11 lg:w-7 lg:h-7 flex items-center justify-center"
+                >
+                  <Trash2 className="w-4 h-4 lg:w-3.5 lg:h-3.5 text-ink/30 hover:text-brand" />
+                </button>
+              </div>
+            ))}
+            {customColsOn && customCols.length < MAX_CUSTOM_COLS && (
+              <button
+                type="button"
+                onClick={addCustomCol}
+                className="flex items-center justify-center gap-1.5 border border-dashed border-line rounded-lg min-h-11 lg:min-h-0 py-1.5 text-xs text-ink/60 hover:border-ink hover:text-ink transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" /> Tambah kolom
+              </button>
+            )}
+          </div>
+
           <button
             onClick={addItem}
             className="flex items-center justify-center gap-1.5 border border-dashed border-line rounded-lg min-h-11 lg:min-h-0 py-2 text-sm text-ink/60 hover:border-ink hover:text-ink transition-colors"
@@ -3943,6 +5297,25 @@ export default function InvoiceGenerator() {
                       <Trash2 className="w-4 h-4 lg:w-3.5 lg:h-3.5 text-ink/30 hover:text-brand" />
                     </button>
                   </div>
+                  {activeCols.length > 0 && (
+                    <div className="grid grid-cols-2 gap-2 lg:hidden">
+                      {activeCols.map((c) => (
+                        <div key={c.id}>
+                          <label className="text-[10px] text-ink/40">
+                            {c.label}
+                          </label>
+                          <input
+                            value={getExtra(it, c.id)}
+                            onChange={(e) =>
+                              updateItemExtra(it.id, c.id, e.target.value)
+                            }
+                            placeholder={customPlaceholder(c.label)}
+                            className="w-full border border-line rounded-lg px-2.5 py-1.5 text-sm outline-none focus:border-ink focus:ring-2 focus:ring-ink/5 transition-shadow"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="flex items-center gap-2">
                     <div className="flex-1">
                       <label className="text-[10px] text-ink/40">Qty</label>
@@ -4441,6 +5814,17 @@ export default function InvoiceGenerator() {
           </button>
         </div>
 
+        <button
+          type="button"
+          onClick={requestNewInvoice}
+          aria-label="Invoice Baru"
+          title="Invoice Baru"
+          className="flex items-center justify-center gap-1.5 h-11 w-11 sm:w-auto sm:px-3.5 lg:h-auto lg:px-3 lg:py-1.5 rounded-full text-xs font-medium border border-line text-ink/70 hover:border-ink hover:text-ink active:bg-sand transition-colors"
+        >
+          <FilePlus className="w-5 h-5 lg:w-3.5 lg:h-3.5" />
+          <span className="hidden sm:inline">Invoice Baru</span>
+        </button>
+
         {/* Desktop: Preview + zoom + Keluar. HP: Preview pindah ke bar bawah,
             Keluar pindah ke sheet ⚙️. */}
         <button
@@ -4500,6 +5884,31 @@ export default function InvoiceGenerator() {
           <Settings className="w-5 h-5" />
         </button>
       </div>
+
+      {/* ── BANNER: draft dipulihkan setelah refresh ─────────────── */}
+      {restoredAt !== null && (
+        <div
+          role="status"
+          className="no-print shrink-0 flex items-center gap-2 pl-3 lg:pl-4 pr-1.5 py-1 bg-sky-50 border-b border-sky-200 text-sky-900"
+        >
+          <Info className="w-4 h-4 shrink-0" />
+          <p className="flex-1 min-w-0 text-xs leading-snug">
+            <span className="font-semibold">Draft dipulihkan</span>
+            <span className="text-sky-900/70">
+              {" "}
+              · terakhir disimpan {formatSavedAt(restoredAt)}
+            </span>
+          </p>
+          <button
+            type="button"
+            onClick={() => setRestoredAt(null)}
+            aria-label="Tutup"
+            className="shrink-0 w-10 h-10 lg:w-8 lg:h-8 flex items-center justify-center rounded-lg hover:bg-sky-100 active:bg-sky-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 flex min-h-0 relative">
         {/* ── SIDEBAR KIRI (desktop) ───────────────────────────────── */}
@@ -4576,7 +5985,12 @@ export default function InvoiceGenerator() {
                   width: "max-content",
                 }}
               >
-                <div ref={pageRef}>
+                <div
+                  ref={pageRef}
+                  data-grid-root
+                  onKeyDown={handleGridKeyDown}
+                  onFocus={handleGridFocus}
+                >
                   <PagedDocument
                     editable
                     {...docProps}
@@ -4748,6 +6162,18 @@ export default function InvoiceGenerator() {
                 {busy === "pdf" ? "Memproses…" : `Unduh ${pdfLabel}`}
               </span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={busy === "export"}
+              className="w-full flex items-center justify-center gap-2 min-h-12 rounded-lg border border-line text-sm font-medium text-ink/80 active:bg-sand disabled:opacity-60"
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {busy === "export" ? "Memproses…" : "Excel"}
+              </span>
+            </button>
           </div>
         </BottomSheet>
       )}
@@ -4783,14 +6209,24 @@ export default function InvoiceGenerator() {
         title={
           confirm?.kind === "logout"
             ? "Keluar dari Invoice Generator?"
-            : `Hapus SJ #${confirmShipment?.seq ?? ""}?`
+            : confirm?.kind === "newInvoice"
+              ? "Mulai invoice baru?"
+              : `Hapus SJ #${confirmShipment?.seq ?? ""}?`
         }
         message={
           confirm?.kind === "logout"
             ? "Data invoice yang sedang dibuat akan hilang kalau belum diunduh atau dibagikan."
-            : "Pengiriman ini dan isinya akan dihapus. Nomor SJ berikutnya akan dirapatkan otomatis."
+            : confirm?.kind === "newInvoice"
+              ? "Isian invoice dan surat jalan yang sekarang akan dikosongkan. Rekening, tanda tangan, dan pengaturan tampilan tetap dipakai."
+              : "Pengiriman ini dan isinya akan dihapus. Nomor SJ berikutnya akan dirapatkan otomatis."
         }
-        confirmLabel={confirm?.kind === "logout" ? "Keluar" : "Hapus"}
+        confirmLabel={
+          confirm?.kind === "logout"
+            ? "Keluar"
+            : confirm?.kind === "newInvoice"
+              ? "Buat Baru"
+              : "Hapus"
+        }
         onConfirm={handleConfirm}
         onCancel={() => setConfirm(null)}
       />
