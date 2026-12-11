@@ -2435,7 +2435,7 @@ function InvoiceDocument({
 
                 {/* Penerima */}
                 <div className="flex flex-col items-center gap-1 w-40">
-                  <div className="h-[72px] w-full" />
+             <div className="h-[96px] w-full" />
                   <div className="w-full border-t border-ink/30 pt-1 text-xs text-ink/50 text-center">
                     Penerima
                   </div>
