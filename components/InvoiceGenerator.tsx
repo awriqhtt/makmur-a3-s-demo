@@ -65,31 +65,17 @@ const MATERAI_THRESHOLD = 5_000_000;
 // di layar ~390px akan scroll horizontal; pinch-zoom / tombol Fit tersedia).
 const READABLE_ZOOM = 0.85;
 
-// ── Ukuran halaman untuk export / print / preview ────────────────────────
-// Lebar dokumen 780px. Tinggi 1100px = rasio A4 (210:297) dikurangi sedikit
-// supaya hasil PDF (296,2mm) dan hasil print (291mm) tidak pernah meluber
-// ke halaman tambahan akibat pembulatan.
 const PAGE_W = 780;
 const PAGE_H = 1100;
-// Ruang cadangan di dasar halaman (jaga-jaga selisih pembulatan ukuran).
 const PAGE_SAFE = 22;
-// Saat blok akhir (total + rekening + TTD) tidak muat, paling banyak sekian
-// baris item terakhir ikut pindah supaya tanda tangan tidak sendirian.
+
 const MAX_CARRY_ROWS = 1;
 
-// Maksimal tambahan padding per baris (px, total atas+bawah) saat halaman
-// yang bukan terakhir direnggangkan supaya tidak terlihat kosong.
+
 const MAX_STRETCH = 16;
 
-// Tinggi tombol "Tambah baris" di editor (mt-2 = 8px + tinggi 16px). Tinggi
-// ini dikurangkan dari margin bawah tabel supaya tombol tidak mengubah posisi
-// blok di bawahnya -> layout editor identik dengan PDF.
 const ADD_ROW_H = 24;
 
-// Level kepadatan: 0 normal, 1 rapat, 2 sangat rapat.
-// pad = padding halaman (margin), gap = jarak kop ke body, meta = jarak blok
-// customer ke tabel, tbl = jarak bawah tabel, tot = padding bawah blok total,
-// row = padding atas/bawah tiap baris item. Level 0 = tampilan asli.
 const DENSITY = [
   { pad: 40, gap: 24, meta: 32, tbl: 24, tot: 24, row: 8 },
   { pad: 32, gap: 16, meta: 20, tbl: 16, tot: 16, row: 5 },
@@ -97,7 +83,7 @@ const DENSITY = [
 ];
 
 // Lokasi gambar cap perusahaan (public/invoice/cap.png).
-const STAMP_SRC = "/invoice/cap.png";
+const STAMP_SRC = "/invoice/cap.png?v=2";
 
 const TOP_OPTIONS = [
   { label: "Cash / COD", days: 0 },
@@ -2420,19 +2406,19 @@ function InvoiceDocument({
                         className="absolute right-2 bottom-1 z-0 h-16 max-w-[110px] object-contain"
                       />
                     )}
-                    {showSjStamp && (
-                      <div className="absolute left-0 bottom-1 z-10">
-                        <StampImage
-                          style={{
-                            width: 124,
-                            height: "auto",
-                            maxWidth: "none",
-                            opacity: 0.88,
-                            transform: "none",
-                          }}
-                        />
-                      </div>
-                    )}
+               {showSjStamp && (
+  <div className="absolute inset-x-0 bottom-0 z-10 flex justify-center pointer-events-none">
+    <StampImage
+      style={{
+        width: 88,
+        height: "auto",
+        maxWidth: "none",
+        opacity: 0.9,
+        transform: "none",
+      }}
+    />
+  </div>
+)}
                   </div>
                   <div className="w-full border-t border-ink/30 pt-1 text-center">
                     <p className="text-xs text-ink/50">Pengirim</p>
@@ -2478,29 +2464,28 @@ function InvoiceDocument({
                 di tab TTD. Nama dan jabatan opsional. */}
                   <div className="flex flex-col items-center gap-1">
                     <p className="text-xs text-ink/60">Hormat kami,</p>
-                    <div className="relative w-40 h-[72px]">
-                      {signatureUrl && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={signatureUrl}
-                          alt="Tanda tangan"
-                          className="absolute right-2 bottom-1 z-0 h-16 max-w-[110px] object-contain"
-                        />
-                      )}
-                      {showStamp && (
-                        <div className="absolute left-0 bottom-1 z-10">
-                          <StampImage
-                            style={{
-                              width: 132,
-                              height: "auto",
-                              maxWidth: "none",
-                              opacity: 0.88,
-                              transform: "none",
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
+                    <div className="relative w-40 h-[96px]">
+  {signatureUrl && (
+    <img
+      src={signatureUrl}
+      alt="Tanda tangan"
+      className="absolute right-2 bottom-1 z-0 h-16 max-w-[110px] object-contain"
+    />
+  )}
+{showStamp && (
+  <div className="absolute inset-x-0 bottom-0 z-10 flex justify-center pointer-events-none">
+    <StampImage
+      style={{
+        width: 92,
+        height: "auto",
+        maxWidth: "none",
+        opacity: 0.9,
+        transform: "none",
+      }}
+    />
+  </div>
+)}
+</div>
                     <div className="w-40 border-t border-ink/30 pt-1 text-center">
                       <p className="text-xs font-semibold text-ink/70">
                         {signerName || "Makmur A3'S"}
